@@ -350,12 +350,27 @@ void ProcessGroupNCCL::initNcclResources() {
       nccl_api_->commCount(nccl_comm_, &comm_size_),
       "NCCL Count failed");
 
+  // Before the watchdog starts, because init() has not set init_state_ yet, so
+  // after a failure the destructor would neither stop the watchdog nor abort
+  // the communicator. Attaching raises if a MemPool segment cannot get its
+  // symmetric window.
+  try {
+    attachMemoryHook();
+  } catch (...) {
+    abortCommIgnoringErrors(
+        *nccl_api_,
+        nccl_comm_,
+        options_c10d_->timeout,
+        "NCCL Abort failed after attaching MemPools failed");
+    nccl_comm_ = nullptr;
+    detachMemoryHook();
+    throw;
+  }
+  publishComm();
+
   if (!blocking_wait_ && !shutdown_) {
     timeout_thread_ = std::thread(&ProcessGroupNCCL::timeoutWatchdog, this);
   }
-
-  attachMemoryHook();
-  publishComm();
 }
 
 void ProcessGroupNCCL::initFromComm(
@@ -680,17 +695,25 @@ void ProcessGroupNCCL::finalize() {
 }
 
 void ProcessGroupNCCL::abortNcclComm() {
-  detachMemoryHook();
   retireComm();
+  // Abort before detaching: a symmetric window registration waiting for peers
+  // holds memory_registration_mutex_, which detaching needs, and the abort
+  // ends the wait. Detaching without a communicator makes no NCCL calls.
   if (nccl_comm_) {
-    waitForNcclCompletion(
-        *nccl_api_,
-        nccl_comm_,
-        nccl_api_->commAbort(nccl_comm_),
-        options_c10d_->timeout,
-        "NCCL Abort failed");
+    try {
+      waitForNcclCompletion(
+          *nccl_api_,
+          nccl_comm_,
+          nccl_api_->commAbort(nccl_comm_),
+          options_c10d_->timeout,
+          "NCCL Abort failed");
+    } catch (...) {
+      detachMemoryHook();
+      throw;
+    }
     nccl_comm_ = nullptr;
   }
+  detachMemoryHook();
 }
 
 void ProcessGroupNCCL::stopWatchdog() {
