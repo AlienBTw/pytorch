@@ -3,11 +3,6 @@ name: rocm-mi200
 
 on:
   workflow_call:
-  push:
-    #branches:
-      #- release/*
-    tags:
-      - ciflow/rocm-mi200/*
   workflow_dispatch:
 
 

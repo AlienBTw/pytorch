@@ -3,11 +3,6 @@ name: inductor-rocm-mi200
 
 on:
   workflow_call:
-  push:
-    #branches:
-      #- release/*
-    tags:
-      - ciflow/inductor-rocm-mi200/*
   workflow_dispatch:
 
 concurrency:

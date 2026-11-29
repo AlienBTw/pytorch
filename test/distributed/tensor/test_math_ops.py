@@ -43,6 +43,7 @@ from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
+    serialTestFile,
     subtest,
     TestCase,
 )
@@ -84,6 +85,11 @@ POOL_BACKWARD_FNS = {
 
 
 aten = torch.ops.aten
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def _max_pool_idx(t):

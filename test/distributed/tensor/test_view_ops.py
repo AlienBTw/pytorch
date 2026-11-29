@@ -37,7 +37,12 @@ from torch.testing._internal.common_device_type import (
     instantiate_device_type_tests,
     skipGPUIf,
 )
-from torch.testing._internal.common_utils import parametrize, run_tests, subtest
+from torch.testing._internal.common_utils import (
+    parametrize,
+    run_tests,
+    serialTestFile,
+    subtest,
+)
 from torch.testing._internal.distributed._tensor.common_dtensor import (
     create_local_tensor_test_class,
     DTensorContinuousTestBase,
@@ -49,6 +54,11 @@ from torch.utils import _pytree as pytree
 
 
 aten = torch.ops.aten
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 class DTensorInplaceViewTest(DTensorContinuousTestBase):

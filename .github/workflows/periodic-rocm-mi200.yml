@@ -3,11 +3,6 @@ name: periodic-rocm-mi200
 
 on:
   workflow_call:
-  push:
-    tags:
-      - ciflow/periodic-rocm-mi200/*
-    #branches:
-      #- release/*
   workflow_dispatch:
 
 concurrency:

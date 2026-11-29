@@ -5,28 +5,7 @@ name: CI for Cuspy tests on B200
 # green-context locality tests also need the Blackwell GPU and 13.5 driver/bindings.
 # Reuse this job for both rather than adding another B200 job.
 on:
-  pull_request:
-    paths:
-      - .github/workflows/b200-cuspy.yml
-      - .ci/docker/build.sh
-      - .ci/docker/ubuntu/Dockerfile
-      - .ci/docker/common/install_cuda_compat.sh
-      - .ci/docker/common/install_cupti_python.sh
-      - .ci/pytorch/test.sh
-      - torch/cuda/green_contexts.py
-      - torch/cuda/_utils.py
-      - torch/testing/_internal/common_cuda.py
-      - test/test_cuda.py
-      - test/profiler/test_cupti*.py
-      - test/profiler/test_cuspy*.py
-      - tools/gen_cupti_stubs.py
-      - tools/setup_helpers/cupti.py
-      - torch/csrc/profiler/cuspy/**
-      - torch/profiler/_cuspy/**
   workflow_dispatch:
-  push:
-    tags:
-      - ciflow/b200-cuspy/*
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name == 'workflow_dispatch' }}

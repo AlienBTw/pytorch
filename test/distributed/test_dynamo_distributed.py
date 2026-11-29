@@ -52,6 +52,7 @@ from torch.testing._internal.common_distributed import (
     skip_if_lt_x_gpu,
 )
 from torch.testing._internal.common_utils import (
+    serialTestFile,
     skipIfTorchInductor,
     skipIfXpu,
     TEST_MULTIACCELERATOR,
@@ -83,6 +84,11 @@ _skipIf_transformers_ge_5_2 = unittest.skipIf(
 
 log = logging.getLogger(__name__)
 device_type = acc.type if (acc := torch.accelerator.current_accelerator()) else "cpu"
+
+
+# No other test runs beside those of this file: test/run_test.py runs every file with
+# "distributed" in its name so.
+pytestmark = serialTestFile()
 
 
 def reset_rng_state():
@@ -313,6 +319,8 @@ def get_hf_bert(rank):
     except ImportError as e:
         raise unittest.SkipTest("Unable to import transformers") from e
 
+    acc = torch.accelerator.current_accelerator(check_available=True)
+    device_type = acc.type if acc else "cpu"
     batch_size, max_length, config, device = (
         4,
         512,
