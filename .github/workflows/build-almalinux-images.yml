@@ -56,3 +56,4 @@ jobs:
           docker-build-dir: almalinux
           DOCKER_TOKEN: ${{ secrets.DOCKER_TOKEN }}
           DOCKER_ID: ${{ secrets.DOCKER_ID }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
