@@ -3,6 +3,7 @@
 
 import itertools
 import math
+import random
 import unittest
 from collections.abc import Sequence
 from contextlib import nullcontext
@@ -30,9 +31,11 @@ from torch.distributed.tensor._ops.utils import (
     is_tensor_evenly_shardable,
     is_tensor_shardable,
 )
+from torch.distributed.tensor._redistribute import redistribute_local_tensor
 from torch.distributed.tensor._utils import (
     _compute_local_shape_and_chunks,
     _compute_local_shape_and_global_offset,
+    _shard_chains,
     compute_global_tensor_info,
     compute_global_tensor_shape,
     compute_local_shape_and_chunks,
@@ -2360,6 +2363,104 @@ class TestIsTensorShardable(LocalTensorTestBase):
                 for dt in (direct, replicated.redistribute(placements=placements)):
                     for fn in (torch.max, torch.amax):
                         self.assertEqual(fn(dt).full_tensor(), fn(x))
+
+
+class TestShardChains(LocalTensorTestBase):
+    world_size = 8
+
+    def test_shard_chains_of_strided_and_ordered_shards(self):
+        """Chains of plain shards follow the shard order; a _StridedShard reads its
+        decoded order, except where the data and the local shapes may disagree: on an
+        uneven dim or with an explicit non-default shard order, it gets no chains."""
+        mesh = init_device_mesh("cpu", (2, 4))
+        strided = (SS(0, 4), S(0))
+        reversed_order = (ShardOrderEntry(tensor_dim=0, mesh_dims=(1, 0)),)
+        physical = {"use_strided_shard_as_shard_order": False}
+        cases = [
+            ((16,), (S(0), S(0)), {"shard_order": reversed_order}, [[1, 0]]),
+            ((16,), strided, {}, [[1, 0]]),
+            ((16,), strided, physical, [[1, 0]]),
+            ((7,), strided, {}, None),
+            ((16,), strided, {**physical, "shard_order": reversed_order}, None),
+        ]
+        for shape, placements, kwargs, expected in cases:
+            with self.subTest(shape=shape, placements=placements, kwargs=kwargs):
+                meta = TensorMeta(torch.Size(shape), (1,), torch.float32)
+                spec = DTensorSpec(mesh, placements, meta, **kwargs)
+                self.assertEqual(_shard_chains(spec), expected)
+        meta = TensorMeta(torch.Size((16,)), (1,), torch.float32)
+        spec = DTensorSpec(mesh, (S(0), S(0)), meta, shard_order=reversed_order)
+        self.assertEqual(_shard_chains(spec, default_order=True), [[0, 1]])
+
+    def test_shard_chains_match_local_data(self):
+        """Wherever _shard_chains gives chains for a random layout, chunking each dim over
+        its mesh dims in that order gives every rank's local tensor."""
+        rng = random.Random(0)
+        for world_size, mesh_shapes in (
+            (8, [(2, 4), (4, 2), (2, 2, 2)]),
+            (6, [(2, 3)]),
+        ):
+            dist.destroy_process_group()
+            dist.init_process_group("fake", rank=0, world_size=world_size)
+            with LocalTensorMode(frozenset(range(world_size))) as mode:
+                meshes = [init_device_mesh("cpu", shape) for shape in mesh_shapes]
+                for _ in range(40):
+                    mesh = rng.choice(meshes)
+                    shape = [rng.choice([1, 2, 3, 5, 6, 8, 12, 16]) for _ in range(2)]
+                    spec = self._random_spec(rng, mesh, shape)
+                    full = torch.arange(float(math.prod(shape))).reshape(shape)
+                    replicated = DTensorSpec(mesh, (R,) * mesh.ndim, spec.tensor_meta)
+                    default = DTensorSpec(mesh, spec.placements, spec.tensor_meta)
+                    for target, default_order in ((spec, False), (default, True)):
+                        chains = _shard_chains(spec, default_order=default_order)
+                        if chains is None:
+                            continue
+                        local = redistribute_local_tensor(full, replicated, target)
+                        with mode.disable():
+                            plain = full._local_tensors[0]
+                            self._check_chains(mesh, chains, plain, local, spec)
+
+    @staticmethod
+    def _random_spec(rng, mesh, shape):
+        placements = [
+            rng.choice([R, S(d), S(d), SS(d, rng.choice([2, 3, 4]))])
+            for d in (rng.randrange(len(shape)) for _ in range(mesh.ndim))
+        ]
+        meta = TensorMeta(torch.Size(shape), torch.empty(shape).stride(), torch.float32)
+        strided = any(isinstance(p, _StridedShard) for p in placements)
+        if strided and rng.random() < 0.5:
+            return DTensorSpec(mesh, tuple(placements), meta)
+        order = []
+        for d in range(len(shape)):
+            mesh_dims = [
+                m
+                for m, p in enumerate(placements)
+                if isinstance(p, Shard | _StridedShard) and p.dim == d
+            ]
+            rng.shuffle(mesh_dims)
+            if mesh_dims:
+                order.append(ShardOrderEntry(tensor_dim=d, mesh_dims=tuple(mesh_dims)))
+        return DTensorSpec(
+            mesh,
+            tuple(placements),
+            meta,
+            shard_order=tuple(order),
+            use_strided_shard_as_shard_order=False,
+        )
+
+    def _check_chains(self, mesh, chains, full, local, spec):
+        ranks = mesh.mesh.flatten().tolist()
+        coordinates = itertools.product(*(range(n) for n in mesh.shape))
+        for rank, coordinate in zip(ranks, coordinates):
+            expected = full
+            for d, chain in enumerate(chains):
+                for m in chain:
+                    shards, _ = S(d)._split_tensor(
+                        expected, mesh.size(m), with_padding=False
+                    )
+                    expected = shards[coordinate[m]]
+            got = local._local_tensors[rank]
+            self.assertTrue(torch.equal(got, expected), msg=f"{spec}, rank {rank}")
 
 
 UtilTestWithLocalTensor = create_local_tensor_test_class(

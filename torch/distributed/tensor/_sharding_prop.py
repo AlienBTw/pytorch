@@ -943,9 +943,14 @@ class ShardingPropagator:
                     ):
                         schema = suggestion_schema or op_schema
                         adjuster = self.op_to_scalar_shape_adjuster[op_schema.op]
-                        suggestion_schema = adjuster(expected_input_specs, schema)
-                        needs_redistribute = True
-                        use_val_from_redistribute_schema = True
+                        adjusted = adjuster(expected_input_specs, schema)
+                        # An adjuster returns its schema unchanged when the local
+                        # args equal the global ones; keeping the flags off then
+                        # keeps the call on the fast path.
+                        if adjusted is not schema:
+                            suggestion_schema = adjusted
+                            needs_redistribute = True
+                            use_val_from_redistribute_schema = True
 
                 # rewrite squeeze to use only globally-singleton dims
                 if op_schema.op in self.squeeze_op_to_dims_variant and (
