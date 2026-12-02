@@ -680,15 +680,17 @@ def propagate_shape_and_sharding(
     With ``strict_view``, a shard the rule cannot keep raises, except for the replicate
     fallbacks the rule records; otherwise it is redistributed. With ``allow_copy`` (an
     op whose output need not alias its input), without ``strict_view`` and without a
-    ``_MaskPartial`` (whose mask has the input's local shape), an analysis that raises
-    a KeyError or RuntimeError (data-dependent guard errors included) is replaced by
-    redistributing every shard of an input dim that a Flatten or Split reshapes,
-    keeping only the shards of dims the view passes through.
+    ``_MaskPartial`` (whose mask has the input's local shape), the analysis's decision
+    stays only if every plain Shard it keeps lines up with its output dim (see
+    ``_ViewShardingPropagator.plain_shards_line_up``). If not, or if the analysis
+    raises a KeyError or RuntimeError (data-dependent guard errors included), every
+    shard of an input dim that a Flatten or Split reshapes is redistributed, keeping
+    only the shards of dims the view passes through.
     """
 
     def propagate(
         placements: Sequence[Placement],
-    ) -> tuple[Sequence[Placement], Sequence[Placement]]:
+    ) -> tuple["_ViewShardingPropagator", Sequence[Placement], Sequence[Placement]]:
         propagator = _ViewShardingPropagator(
             placements, global_input_shape, rule, mesh_sizes, strict_view
         )
@@ -696,7 +698,7 @@ def propagate_shape_and_sharding(
         output_placements = propagator.rewrite_output_placements(
             input_tgt_placements, input_to_output_tensor_dims
         )
-        return input_tgt_placements, output_placements
+        return propagator, input_tgt_placements, output_placements
 
     may_copy = (
         allow_copy
@@ -704,7 +706,11 @@ def propagate_shape_and_sharding(
         and not any(isinstance(p, _MaskPartial) for p in input_src_placements)
     )
     try:
-        return propagate(input_src_placements)
+        propagator, input_tgt_placements, output_placements = propagate(
+            input_src_placements
+        )
+        if not may_copy or propagator.plain_shards_line_up(input_tgt_placements):
+            return input_tgt_placements, output_placements
     except (KeyError, RuntimeError):
         if not may_copy:
             raise
@@ -715,7 +721,7 @@ def propagate_shape_and_sharding(
         Replicate() if isinstance(p, Shard | _StridedShard) and p.dim in reshaped else p
         for p in input_src_placements
     ]
-    return propagate(passthrough_placements)
+    return propagate(passthrough_placements)[1:]
 
 
 class _ViewShardingPropagator:
@@ -929,6 +935,74 @@ class _ViewShardingPropagator:
             if isinstance(placement, Shard) and placement.dim == input_dim.input_dim:
                 return mesh_dim, placement
         return None, None
+
+    @staticmethod
+    def _shards_line_up(in_size: int, out_size: int, mesh_sizes: Sequence[int]) -> bool:
+        """Whether nested shards of an input and an output dim hold the same data.
+
+        Both dims cover the same elements and are sharded over ``mesh_sizes`` in
+        order, so every rank's shards must cover the same fraction of their dims.
+        Symbolic sizes count as lining up.
+        """
+        if not (isinstance(in_size, int) and isinstance(out_size, int)):
+            return True
+        # Chunking a size s over m ranks gives full chunks below rank s // chunk,
+        # the remainder at that rank and empty shards after it, so only these ranks
+        # give distinct (input, output) shard sizes; each level keeps those pairs.
+        pairs = {(in_size, out_size)}
+        for m in mesh_sizes:
+            next_pairs = set()
+            for a, b in pairs:
+                ca, cb = -(-a // m), -(-b // m)
+                ranks = {0}
+                for s, c in ((a, ca), (b, cb)):
+                    if c:
+                        ranks.update(r for r in (s // c, s // c + 1) if r < m)
+                for r in ranks:
+                    next_pairs.add(
+                        (min(ca, max(0, a - r * ca)), min(cb, max(0, b - r * cb)))
+                    )
+            pairs = next_pairs
+        return all(s_in * out_size == s_out * in_size for s_in, s_out in pairs)
+
+    def plain_shards_line_up(self, placements: Sequence[Placement]) -> bool:
+        """Whether every plain Shard kept in ``placements`` lines up with its output dim.
+
+        A plain Shard can stay on a dim the view passes through, which lines up,
+        or on the first input dim of a Flatten or of a Split's input, which is
+        checked. Empty tensors and symbolic sizes count as lining up. So do dims
+        that also have a ``_StridedShard``: the check models plain shards only, so
+        it leaves those plans to the analysis, a deliberate scope limit.
+        """
+        from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+        shape = self.global_input_shape
+        if statically_known_true(math.prod(shape) == 0):
+            return True
+        for cmd in self.rule:
+            if isinstance(cmd, Split) and cmd.split_id == 0:
+                source, out_size = cmd.input_dim, cmd.group_shape[0]
+            elif isinstance(cmd, Flatten):
+                dims = [cast(InputDim, d).input_dim for d in cmd.input_dims]
+                source, out_size = cmd, math.prod(shape[d] for d in dims)
+            else:
+                continue
+            first = source.input_dims[0] if isinstance(source, Flatten) else source
+            if not isinstance(first, InputDim):
+                continue
+            dim = first.input_dim
+            if any(isinstance(p, _StridedShard) and p.dim == dim for p in placements):
+                continue
+            mesh_sizes = [
+                self.mesh_sizes[mesh_dim]
+                for mesh_dim, p in enumerate(placements)
+                if isinstance(p, Shard) and p.dim == dim
+            ]
+            if mesh_sizes and not self._shards_line_up(
+                shape[dim], out_size, mesh_sizes
+            ):
+                return False
+        return True
 
     def _find_shard_for_split(
         self,
