@@ -1472,7 +1472,7 @@ class DistTensorOpsTest(DTensorContinuousTestBase):
         """
         propagator = DTensor._op_dispatcher.sharding_propagator
         aten = torch.ops.aten
-        for op in (aten.narrow_copy.default, aten.view_copy.out):
+        for op in (aten.narrow_copy.default, aten.view_copy.out, aten.expand_copy.out):
             self.assertIn(op, propagator.op_to_scalar_shape_adjuster)
             self.assertTrue(propagator._uses_built_in_rule(op), msg=str(op))
 
