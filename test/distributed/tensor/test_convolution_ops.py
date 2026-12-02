@@ -337,6 +337,30 @@ class DistConvolutionOpsTest(DTensorContinuousTestBase):
         self.assertEqual(x_dt.grad.shape, x_ref.grad.shape)
         self.assertEqual(x_dt.grad.full_tensor(), x_ref.grad)
 
+    @with_tf32_off
+    @with_comms
+    def test_convolution_out_last_dim_shard(self):
+        device_mesh = self.build_device_mesh()
+        weight = torch.randn(5, 3, 1, 4, device=self.device_type)
+        w_dt = distribute_tensor(weight, device_mesh, [Replicate()])
+        conv_args = ([1, 4], [0, 0], [1, 1], False, [0, 0], 1)
+
+        def conv_out(width, out_placement):
+            x = torch.randn(2, 3, 4, width, device=self.device_type)
+            expected = torch.convolution(x, weight, None, *conv_args)
+            zeros = torch.zeros_like(expected)
+            out = distribute_tensor(zeros, device_mesh, [out_placement])
+            x_dt = distribute_tensor(x, device_mesh, [Shard(3)])
+            torch.ops.aten.convolution.out(x_dt, w_dt, None, *conv_args, out=out)
+            self.assertEqual(out.placements, (out_placement,))
+            self.assertEqual(out.full_tensor(), expected)
+
+        # Stride 4 on 2 ranks: width 16 shards into whole windows, width 18 does not.
+        conv_out(16, Shard(3))
+        with self.assertRaisesRegex(RuntimeError, "no valid sharding strategy"):
+            conv_out(18, Shard(3))
+        conv_out(18, Replicate())
+
     @with_comms
     def test_conv2d_module_no_bias(self):
         """Test nn.Conv2d module with bias=False (Issue #167091)

@@ -190,9 +190,10 @@ def _convolution_full_mesh_strategy_filter(
     input_specs: list[DTensorSpec],
     _output_specs: DTensorSpec | tuple[DTensorSpec | None, ...],
 ) -> bool:
-    if op_schema.op == aten.convolution.default:
+    packet = op_schema.op.overloadpacket
+    if packet == aten.convolution:
         input_idx, stride_idx = 0, 3
-    elif op_schema.op == aten.convolution_backward.default:
+    elif packet == aten.convolution_backward:
         input_idx, stride_idx = 1, 4
     else:
         raise AssertionError(f"Unexpected op {op_schema.op}")
