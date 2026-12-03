@@ -36,11 +36,21 @@ from torch.distributed.tensor._utils import (
     compute_local_stride,
     try_find_mesh_from_args,
 )
-from torch.distributed.tensor.placement_types import _StridedShard, Shard
+from torch.distributed.tensor.placement_types import _MaskPartial, _StridedShard, Shard
 from torch.utils._pytree import tree_map
 
 
 aten = torch.ops.aten
+
+# squeeze_copy's built-in strategy comes with three special cases: the rewrite
+# of its local call to squeeze only global singletons, the decomposition's
+# strategy for inputs with a _MaskPartial, and the export TP pass's replicated
+# path. They apply only while that strategy is the op's rule (see
+# ShardingPropagator._uses_built_in_rule), so a rule registered in its place
+# runs as the op did without a strategy.
+_SQUEEZE_COPY_OPS = frozenset(
+    (aten.squeeze_copy.default, aten.squeeze_copy.dim, aten.squeeze_copy.dims)
+)
 
 log = logging.getLogger(__name__)
 
@@ -426,6 +436,15 @@ class ShardingPropagator:
             OpOverload,
             Callable[[list[DTensorSpec], OpSchema], OpSchema],
         ] = {}
+        # The strategies registered by DTensor itself, recorded by
+        # _record_built_in_rules once its op modules are imported and compared
+        # by identity with the registered ones in _uses_built_in_rule.
+        self._built_in_op_strategy_funcs: dict[
+            OpOverload, Callable[[OpSchema], StrategyType]
+        ] = {}
+        self._built_in_single_dim_strategy_funcs: dict[
+            OpOverload, _SingleDimStrategyInfo
+        ] = {}
         # squeeze ops that need dim arg rewritten to only globally-singleton dims
         self.squeeze_op_to_dims_variant: dict[OpOverload, OpOverload] = {
             aten.squeeze.default: aten.squeeze.dims,
@@ -434,6 +453,9 @@ class ShardingPropagator:
             aten.squeeze_.default: aten.squeeze_.dims,
             aten.squeeze_.dim: aten.squeeze_.dims,
             aten.squeeze_.dims: aten.squeeze_.dims,
+            aten.squeeze_copy.default: aten.squeeze_copy.dims,
+            aten.squeeze_copy.dim: aten.squeeze_copy.dims,
+            aten.squeeze_copy.dims: aten.squeeze_copy.dims,
         }
 
     def register_sharding_prop_rule(
@@ -516,6 +538,36 @@ class ShardingPropagator:
         self.op_strategy_funcs[op_overload] = strategy_func
         if schema_info is not None:
             self.op_to_schema_info[op_overload] = schema_info
+
+    def _record_built_in_rules(self) -> None:
+        """Record the strategies registered so far as DTensor's own.
+
+        Called once DTensor's op modules are imported. Rules registered later
+        count as user rules, including the ones DTensor installs after import:
+        the strategy for ``prims.fma.default``, registered when inductor creates
+        its prims, and context parallel's temporary SDPA strategies.
+        """
+        self._built_in_op_strategy_funcs = dict(self.op_strategy_funcs)
+        self._built_in_single_dim_strategy_funcs = dict(
+            self.op_single_dim_strategy_funcs
+        )
+
+    def _uses_built_in_rule(self, op: OpOverload) -> bool:
+        """Whether ``op`` is propagated by the rule DTensor registered for it.
+
+        That is its built-in strategy or, without one, its decomposition. A user
+        rule replaces it: ``register_single_dim_strategy`` replaces the single-dim
+        strategy, and ``register_sharding`` adds an op_strategy_funcs entry and
+        the op's cache key, even where a single-dim strategy still takes
+        precedence. The check is by identity, so a wrapper around a built-in
+        strategy counts as a user rule too.
+        """
+        built_in_strategy = self._built_in_op_strategy_funcs.get(op)
+        built_in_single_dim = self._built_in_single_dim_strategy_funcs.get(op)
+        return (
+            self.op_strategy_funcs.get(op) is built_in_strategy
+            and self.op_single_dim_strategy_funcs.get(op) is built_in_single_dim
+        )
 
     def _propagate_tensor_meta_non_cached(
         self, op_schema: OpSchema
@@ -756,6 +808,19 @@ class ShardingPropagator:
 
         single_dim_strategy_info = self.op_single_dim_strategy_funcs.get(op_schema.op)
         op_strategy_func = self.op_strategy_funcs.get(op_schema.op)
+        # A _MaskPartial's mask has the input's local shape, so the plan that
+        # reduces it depends on the whole input layout: under squeeze_copy's
+        # built-in strategy, such inputs use the decomposition's strategy.
+        squeeze_copy_built_in = (
+            op_schema.op in _SQUEEZE_COPY_OPS and self._uses_built_in_rule(op_schema.op)
+        )
+        decompose_mask_partial = squeeze_copy_built_in and any(
+            isinstance(p, _MaskPartial)
+            for spec in op_schema.args_spec
+            for p in spec.placements
+        )
+        if decompose_mask_partial:
+            op_strategy_func = None
         decomp_exception = None
         if single_dim_strategy_info is not None or op_strategy_func is not None:
             # Validate that tensor_meta count matches expected outputs from op schema.
@@ -883,7 +948,9 @@ class ShardingPropagator:
                         use_val_from_redistribute_schema = True
 
                 # rewrite squeeze to use only globally-singleton dims
-                if op_schema.op in self.squeeze_op_to_dims_variant:
+                if op_schema.op in self.squeeze_op_to_dims_variant and (
+                    op_schema.op not in _SQUEEZE_COPY_OPS or squeeze_copy_built_in
+                ):
                     schema = suggestion_schema or op_schema
                     adjusted = self._adjust_squeeze_to_global_singletons(schema)
                     if adjusted is not None:
@@ -1083,8 +1150,9 @@ class ShardingPropagator:
 
     def _adjust_squeeze_to_global_singletons(self, schema: OpSchema) -> OpSchema | None:
         """
-        Rewrite a squeeze or squeeze_ call that could squeeze a dim of local size 1
-        to the ``.dims`` overload of the same op with only the global singletons.
+        Rewrite a squeeze, squeeze_ or squeeze_copy call that could squeeze a dim of
+        local size 1 to the ``.dims`` overload of the same op with only the global
+        singletons.
         Returns None if the original call already squeezes the right dims locally.
         """
         from torch.fx.experimental.symbolic_shapes import (
@@ -1106,9 +1174,13 @@ class ShardingPropagator:
             return 0 <= d < ndim and guard_or_false(global_shape[d] == 1)
 
         # guard_or_false: conservatively keep dims when size is symbolic/unknown
-        if schema.op in (aten.squeeze.default, aten.squeeze_.default):
+        if schema.op in (
+            aten.squeeze.default,
+            aten.squeeze_.default,
+            aten.squeeze_copy.default,
+        ):
             candidates: Sequence[int] = range(ndim)
-        elif schema.op in (aten.squeeze.dim, aten.squeeze_.dim):
+        elif schema.op in (aten.squeeze.dim, aten.squeeze_.dim, aten.squeeze_copy.dim):
             candidates = (normalize(cast(int, schema.args_schema[1])),)
         else:
             dims = cast(Sequence[int], schema.args_schema[1])
