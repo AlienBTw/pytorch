@@ -436,6 +436,17 @@ class ShardingPropagator:
             OpOverload,
             Callable[[list[DTensorSpec], OpSchema], OpSchema],
         ] = {}
+        # Per-op check of the strategy that _select_min_cost_strategy selected,
+        # called with the op schema, the full OpStrategy of costed candidates the
+        # selection was made from, and the selected OpSpec. It returns the OpSpec
+        # to use, which must be one of the candidates' strategies, or raises. It
+        # runs only for ops whose strategy is an OpStrategy, not for the
+        # children of a TupleStrategy or for ops propagated by op_to_rules, and
+        # only while the op's rule is DTensor's own (see _uses_built_in_rule).
+        # Populated by op modules.
+        self._op_to_selected_strategy_check: dict[
+            OpOverload, Callable[[OpSchema, OpStrategy, OpSpec], OpSpec]
+        ] = {}
         # The strategies registered by DTensor itself, recorded by
         # _record_built_in_rules once its op modules are imported and compared
         # by identity with the registered ones in _uses_built_in_rule.
@@ -880,6 +891,9 @@ class ShardingPropagator:
                 _propagate_use_strided_shard_flag(op_strategy, op_schema)
                 # single Op strategy
                 output_strategy = _select_min_cost_strategy(op_strategy, op_schema)
+                check = self._op_to_selected_strategy_check.get(op_schema.op)
+                if check is not None and self._uses_built_in_rule(op_schema.op):
+                    output_strategy = check(op_schema, op_strategy, output_strategy)
 
                 # check if we need to redistribute the input
                 needs_redistribute = False
