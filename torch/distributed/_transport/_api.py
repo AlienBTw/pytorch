@@ -162,6 +162,29 @@ class Memory(Protocol):
     def to_remote_buffer(self, *, timeout: float | None = None) -> RemoteBuffer: ...
 
 
+class PreparedBatch(ABC):
+    """A batch of reads or writes prepared once for repeated submission.
+
+    Obtain an instance from :meth:`Transport.prepare_write_batch` or
+    :meth:`Transport.prepare_read_batch` and pass it to
+    :meth:`Transport.write_batch` / :meth:`Transport.write_batch_async` or
+    :meth:`Transport.read_batch` / :meth:`Transport.read_batch_async`.
+    """
+
+    @abstractmethod
+    def close(self, *, timeout: float | None = None) -> None:
+        """Wait for any in-flight submission and release prepared resources.
+
+        Errors from unwaited submissions are not raised by ``close``.
+        """
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+
 class Transport(ABC):
     """Base class for one-sided tensor transports.
 
@@ -499,13 +522,15 @@ class Transport(ABC):
 
     def write_batch(
         self,
-        transfers: Sequence[tuple[MemoryView, RemoteBuffer]],
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer]] | PreparedBatch,
         *,
         async_op: bool = False,
         timeout: float | None = None,
     ) -> int | Work:
         """Write each local view to its remote buffer as one batch.
 
+        ``transfers`` may be a sequence of ``(local_view, remote_buffer)`` pairs
+        or a :class:`PreparedBatch` returned by :meth:`prepare_write_batch`.
         Backends with native batching may override ``write_batch``/``read_batch``
         directly (for example, to return a single backend-specific ``Work``), or
         override ``_submit_batch`` to reuse ``_BatchWork``. Overrides must
@@ -518,27 +543,53 @@ class Transport(ABC):
 
     def read_batch(
         self,
-        transfers: Sequence[tuple[MutableMemoryView, RemoteBuffer]],
+        transfers: Sequence[tuple[MutableMemoryView, RemoteBuffer]] | PreparedBatch,
         *,
         async_op: bool = False,
         timeout: float | None = None,
     ) -> int | Work:
         """Read each remote buffer into its local view as one batch.
 
-        See ``write_batch`` for backend override requirements.
+        ``transfers`` may be a sequence of ``(local_view, remote_buffer)`` pairs
+        or a :class:`PreparedBatch` returned by :meth:`prepare_read_batch`. See
+        ``write_batch`` for backend override requirements.
         """
         return self._transfer_batch(
             "READ", transfers, async_op=async_op, timeout=timeout
         )
 
+    def prepare_write_batch(
+        self,
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer]],
+        *,
+        timeout: float | None = None,
+    ) -> PreparedBatch:
+        """Prepare a write batch for repeated submission when supported."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support prepared batches"
+        )
+
+    def prepare_read_batch(
+        self,
+        transfers: Sequence[tuple[MutableMemoryView, RemoteBuffer]],
+        *,
+        timeout: float | None = None,
+    ) -> PreparedBatch:
+        """Prepare a read batch for repeated submission when supported."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support prepared batches"
+        )
+
     def _transfer_batch(
         self,
         operation: Literal["WRITE", "READ"],
-        transfers: Sequence[tuple[MemoryView, RemoteBuffer]],
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer]] | PreparedBatch,
         *,
         async_op: bool,
         timeout: float | None,
     ) -> int | Work:
+        if isinstance(transfers, PreparedBatch):
+            raise TypeError("prepared batch does not belong to this transport")
         _validate_timeout(timeout)
         timeout = self._default_timeout if timeout is None else timeout
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -719,7 +770,7 @@ class Transport(ABC):
 
     async def write_batch_async(
         self,
-        transfers: Sequence[tuple[MemoryView, RemoteBuffer]],
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer]] | PreparedBatch,
         *,
         timeout: float | None = None,
     ) -> None:
@@ -728,7 +779,7 @@ class Transport(ABC):
 
     async def read_batch_async(
         self,
-        transfers: Sequence[tuple[MutableMemoryView, RemoteBuffer]],
+        transfers: Sequence[tuple[MutableMemoryView, RemoteBuffer]] | PreparedBatch,
         *,
         timeout: float | None = None,
     ) -> None:
@@ -738,7 +789,7 @@ class Transport(ABC):
     async def _transfer_batch_async(
         self,
         transfer_batch: Callable[..., int | Work],
-        transfers: Sequence[tuple[MemoryView, RemoteBuffer]],
+        transfers: Sequence[tuple[MemoryView, RemoteBuffer]] | PreparedBatch,
         timeout: float | None,
     ) -> None:
         _validate_timeout(timeout)

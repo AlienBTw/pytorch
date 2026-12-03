@@ -1198,6 +1198,223 @@ class TestNIXLTransport(TransportTestMixin, TestCase):
         self.assertEqual(loads.call_count, 1)
         self.assertEqual(starts.call_count, 0)
 
+    def test_prepared_batch_reuses_handles(self):
+        first, second = self.make_transport_pair()
+        with patch.object(_nixl, "_load_backend", return_value=self.backend()):
+            third = new_transport("nixl", agent_name="third", plugin=self.plugin)
+        self.addCleanup(third.close)
+        first.connect(third.bind())
+        sources = [torch.arange(8, dtype=torch.uint8) + 8 * i for i in range(2)]
+        dram_mem = first.register_memory(sources[0])
+        vram_mem = first.register_memory(sources[1])
+        dram, vram = dram_mem.to_view(), vram_mem.to_view()
+        vram._memory._registration.memory_type = "VRAM"
+        targets = [torch.zeros(8, dtype=torch.uint8) for _ in range(3)]
+        remotes = [
+            peer.register_memory(t).to_remote_buffer()
+            for peer, t in zip((second, second, third), targets)
+        ]
+        pairs = [
+            (dram[:4], remotes[0][4:]),
+            (dram[4:], remotes[1][:4]),
+            (vram[:4], remotes[0][:4]),
+            (dram, remotes[2]),
+            (vram[:0], remotes[1]),
+        ]
+
+        def check_targets():
+            self.assertEqual(targets[0], torch.cat([sources[1][:4], sources[0][:4]]))
+            self.assertEqual(targets[1][:4], sources[0][4:])
+            self.assertEqual(targets[1][4:].count_nonzero(), 0)
+            self.assertEqual(targets[2], sources[0])
+
+        agent = first._agent
+        with (
+            patch.object(
+                agent, "add_remote_agent", wraps=agent.add_remote_agent
+            ) as loads,
+            patch.object(
+                agent, "initialize_xfer", wraps=agent.initialize_xfer
+            ) as starts,
+            patch.object(agent, "transfer", wraps=agent.transfer) as posts,
+        ):
+            with first.prepare_write_batch(pairs) as batch:
+                self.assertEqual(loads.call_count, 3)
+                self.assertEqual(starts.call_count, 3)
+                self.assertEqual(posts.call_count, 0)
+                self.assertEqual(agent.released, 0)
+                with self.assertRaisesRegex(RuntimeError, "open prepared batch"):
+                    first.unregister_memory(dram_mem)
+                with self.assertRaisesRegex(TypeError, "read prepared batch"):
+                    first.read_batch(batch)
+                with self.assertRaisesRegex(TypeError, "does not belong"):
+                    second.write_batch(batch)
+
+                # Submit 3 times (sync, async_op, asyncio) without rebuilding handles.
+                self.assertEqual(first.write_batch(batch), 0)
+                check_targets()
+
+                for src in sources:
+                    src.add_(1)
+                for tgt in targets:
+                    tgt.zero_()
+                work = first.write_batch(batch, async_op=True)
+                self.assertTrue(work.wait())
+                check_targets()
+
+                for src in sources:
+                    src.add_(1)
+                for tgt in targets:
+                    tgt.zero_()
+                asyncio.run(first.write_batch_async(batch))
+                check_targets()
+
+                self.assertEqual(loads.call_count, 3)
+                self.assertEqual(starts.call_count, 3)
+                self.assertEqual(posts.call_count, 9)
+                self.assertEqual(agent.released, 0)
+                self.assertEqual(len(first._transfers), 3)
+
+            batch.close()  # Idempotent.
+            self.assertEqual(agent.released, 3)
+            self.assertEqual((first._transfers, first._pending), ({}, {}))
+            with self.assertRaisesRegex(RuntimeError, "prepared batch is closed"):
+                first.write_batch(batch)
+        first.unregister_memory(dram_mem)
+        first.unregister_memory(vram_mem)
+
+        read_target = torch.zeros(8, dtype=torch.uint8)
+        read_mem = first.register_memory(read_target)
+        with first.prepare_read_batch([(read_mem.to_mutable_view(), remotes[2])]) as rb:
+            with self.assertRaisesRegex(TypeError, "write prepared batch"):
+                first.write_batch(rb)
+            self.assertEqual(first.read_batch(rb), 0)
+            self.assertEqual(read_target, sources[0])
+            read_target.zero_()
+            asyncio.run(first.read_batch_async(rb))
+            self.assertEqual(read_target, sources[0])
+        first.unregister_memory(read_mem)
+
+        with first.prepare_write_batch([]) as empty:
+            self.assertEqual(first.write_batch(empty), 0)
+            self.assertTrue(first.write_batch(empty, async_op=True).is_completed())
+            asyncio.run(first.write_batch_async(empty))
+
+    def test_prepared_batch_resize_after_prepare_rejected(self):
+        first, second = self.make_transport_pair()
+        src = torch.arange(8, dtype=torch.uint8)
+        dst = torch.zeros(8, dtype=torch.uint8)
+        src_mem = first.register_memory(src)
+        remote = second.register_memory(dst).to_remote_buffer()
+        with first.prepare_write_batch([(src_mem.to_view(), remote)]) as batch:
+            src.resize_(16)
+            with patch.object(
+                first._agent, "transfer", wraps=first._agent.transfer
+            ) as posts:
+                with self.assertRaisesRegex(RuntimeError, "resized"):
+                    first.write_batch(batch)
+                self.assertEqual(posts.call_count, 0)
+
+    def test_prepared_batch_failed_post_not_posted_does_not_hang(self):
+        first, source, targets, remotes = self.connect_peers()
+        pairs = [(source.to_view(), remotes[0]), (source.to_view(), remotes[1])]
+        agent = first._agent
+
+        class nixlNotPostedError(Exception):
+            pass
+
+        batch = first.prepare_write_batch(pairs)
+        with (
+            patch.object(agent, "transfer", side_effect=RuntimeError("stale metadata")),
+            patch.object(agent, "check_xfer_state", side_effect=nixlNotPostedError),
+        ):
+            work = first.write_batch(batch, async_op=True)
+            with self.assertRaisesRegex(RuntimeError, "stale metadata"):
+                work.wait(timedelta(seconds=1))
+        self.assertTrue(work.is_completed())
+        with self.assertRaisesRegex(RuntimeError, "prepared batch failed"):
+            first.write_batch(batch)
+        batch.close(timeout=1)
+        self.assertEqual(agent.released, 2)
+        self.assertEqual((first._transfers, first._pending), ({}, {}))
+
+    def test_prepared_batch_in_flight_close_and_transport_close(self):
+        first, source, targets, remotes = self.connect_peers()
+        pairs = [(source.to_view(), remotes[0]), (source.to_view(), remotes[1])]
+        batch = first.prepare_write_batch(pairs)
+        agent = first._agent
+        with patch.object(agent, "transfer_state", "PROC"):
+            work = first.write_batch(batch, async_op=True)
+            with self.assertRaisesRegex(RuntimeError, "in flight"):
+                first.write_batch(batch)
+            with self.assertRaisesRegex(RuntimeError, "open prepared batch"):
+                first.unregister_memory(source)
+            with self.assertRaisesRegex(TimeoutError, "remains pending"):
+                batch.close(timeout=0.001)
+            self.assertEqual(agent.released, 0)
+        # Transport close drains the in-flight submit and closes open batches.
+        first.close()
+        self.assertTrue(work.is_completed())
+        self.assertTrue(batch._closed)
+        self.assertEqual(first._prepared_batches, set())
+        self.assertEqual(agent.released, 2)
+        self.assertEqual((first._transfers, first._pending), ({}, {}))
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            first.write_batch(batch)
+        batch.close()  # No-op after transport close.
+
+    def test_prepared_batch_failures_and_timeout_zero(self):
+        first, source, targets, remotes = self.connect_peers()
+        pairs = [(source.to_view(), remotes[0]), (source.to_view(), remotes[1])]
+        agent = first._agent
+        initialize = agent.initialize_xfer
+
+        def fail_second(operation, local, remote, remote_agent, **kwargs):
+            if remote_agent == "third":
+                raise RuntimeError("init failed")
+            return initialize(operation, local, remote, remote_agent, **kwargs)
+
+        with patch.object(agent, "initialize_xfer", side_effect=fail_second):
+            with self.assertRaisesRegex(RuntimeError, "init failed"):
+                first.prepare_write_batch(pairs)
+        self.assertEqual(agent.released, 1)
+        self.assertEqual(first._transfers, {})
+        self.assertEqual(first._prepared_batches, set())
+        self.assertEqual(source._registration.prepared_refs, 0)
+
+        # Pre-dispatch timeout=0 raises without breaking the prepared batch.
+        batch = first.prepare_write_batch(pairs, timeout=0)
+        with self.assertRaisesRegex(TimeoutError, "before dispatch"):
+            first.write_batch(batch, timeout=0)
+        self.assertEqual(first.write_batch(batch), 0)
+        batch.close()
+        self.assertEqual(agent.released, 3)
+
+        # Release failure latches closing and retries cleanly on transport.close().
+        batch2 = first.prepare_write_batch(pairs)
+        orig_release = agent.release_xfer_handle
+        calls = 0
+
+        def fail_second_release(handle):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("release failed")
+            return orig_release(handle)
+
+        with patch.object(
+            agent, "release_xfer_handle", side_effect=fail_second_release
+        ):
+            with self.assertRaisesRegex(RuntimeError, "release failed"):
+                batch2.close()
+        self.assertTrue(first._closing)
+        self.assertIn(first, _nixl._live_transports)
+        self.assertEqual(agent.released, 4)
+        first.close()
+        self.assertTrue(first._closed)
+        self.assertEqual(agent.released, 5)
+        self.assertNotIn(first, _nixl._live_transports)
+
     def test_batch_checks_metadata_before_dispatch(self):
         first, source, targets, remotes = self.connect_peers()
         view = source.to_view()
