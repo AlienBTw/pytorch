@@ -5,19 +5,22 @@ import json
 import threading
 from dataclasses import dataclass
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 from torch.distributed._transport import (
     _registry,
     available_transports,
+    Memory,
     MemoryView,
     MutableMemoryView,
     new_transport,
     register_transport,
+    Storage,
     Transport,
     wait_all,
 )
+from torch.distributed._transport._api import _StreamTransfer
 from torch.distributed._transport._serialization import _WireDescriptor
 from torch.testing._internal.common_utils import (
     instantiate_parametrized_tests,
@@ -328,6 +331,47 @@ class TestTransportWork(TestCase):
         with _TestTransport() as transport:
             with self.assertRaisesRegex(NotImplementedError, "async close"):
                 asyncio.run(transport.close_async())
+
+    def test_storage_is_not_memory(self):
+        class _Memory:
+            def to_view(self, offset=None, length=None): ...
+
+            def to_mutable_view(self, offset=None, length=None): ...
+
+            def to_remote_buffer(self, *, timeout=None): ...
+
+        class _Storage:
+            memory_type = "FILE"
+
+            def to_remote_buffer(self, *, timeout=None): ...
+
+        self.assertIsInstance(_Memory(), Memory)
+        self.assertNotIsInstance(_Memory(), Storage)
+        self.assertIsInstance(_Storage(), Storage)
+
+    def test_stream_transfers_retain_buffers(self):
+        transport = _TestTransport()
+        ordering = MagicMock()
+        with patch.object(transport, "_cuda_stream", return_value=ordering):
+            transport.write_stream("view", "remote", stream=MagicMock(), timeout=1.0)
+            transport.read_stream("view", "remote", stream=MagicMock())
+        write, read = (call.args[0] for call in ordering.enqueue.call_args_list)
+        self.assertEqual(
+            write, _StreamTransfer(transport.write_async, "view", "remote", 1.0)
+        )
+        self.assertEqual(
+            read, _StreamTransfer(transport.read_async, "view", "remote", None)
+        )
+        ordering.retained_transfers.return_value = [write]
+        transport._cuda_streams[0, 0] = ordering
+        self.assertEqual(transport._cuda_stream_transfers(), [write])
+
+    def test_storage_requires_backend_support(self):
+        with _TestTransport() as transport:
+            with self.assertRaisesRegex(NotImplementedError, "storage"):
+                transport.register_storage("FILE", "/tmp/x", 1)
+            with self.assertRaisesRegex(NotImplementedError, "storage"):
+                transport.unregister_storage(None)
 
     def test_future_only_work_does_not_poll(self):
         future = torch.futures.Future()
