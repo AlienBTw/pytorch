@@ -15,6 +15,10 @@ from torch.distributed.tensor import (
     Shard,
 )
 from torch.distributed.tensor._dtensor_spec import TensorMeta
+from torch.distributed.tensor._nonlinear_redux import (
+    _get_output_sharding,
+    minmax_dim_handler,
+)
 from torch.distributed.tensor._sharding_prop import ShardingPropagator
 from torch.distributed.tensor.debug import CommDebugMode
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
@@ -1757,10 +1761,103 @@ class DistArgMaxArgMinTest(DTensorContinuousTestBase):
             self.assertEqual(op(dtensor, dim=0).full_tensor(), op(tensor, dim=0))
             self.assertEqual(op(dtensor).full_tensor(), op(tensor))
 
+    @parametrize("op_name", ["argmax", "argmin", "max", "min"])
+    @parametrize("keepdim", [False, True])
+    def test_nonlinear_reduction_multidim_layout(self, op_name, keepdim):
+        mesh = self.build_device_mesh()
+        tensor = torch.tensor(
+            [[0.0, 0.0, 9.0], [5.0, 5.0, 1.0], [1.0, 7.0, 9.5]],
+            device=self.device_type,
+        )
+        placements = [
+            (Shard(0), Replicate()),
+            (Replicate(), Shard(0)),
+            (Shard(1), Replicate()),
+            (Replicate(), Shard(1)),
+            (Shard(0), Shard(1)),
+            (Shard(1), Shard(0)),
+        ]
+        op = getattr(torch, op_name)
+        for inp in [tensor, tensor[:, :1], tensor[:1, :]]:
+            for dim in [0, 1, -1, -2, None]:
+                if dim is None:
+                    if op_name in ("max", "min"):
+                        continue
+                expected = op(inp, dim=dim, keepdim=keepdim)
+                expected = expected if isinstance(expected, tuple) else (expected,)
+                for layout in placements:
+                    dt = distribute_tensor(inp, mesh, layout)
+                    packet = getattr(torch.ops.aten, op_name)
+                    overload = (
+                        packet.dim if op_name in ("max", "min") else packet.default
+                    )
+                    plan = _get_output_sharding(overload, (dt, dim, keepdim), {})
+                    specs = plan.output_spec
+                    specs = specs if isinstance(specs, tuple) else (specs,)
+                    result = op(dt, dim=dim, keepdim=keepdim)
+                    results = [result]
+                    if op_name in ("max", "min"):
+                        # Normal min/max dispatch bypasses this dedicated handler.
+                        args = (dt, dim, keepdim)
+                        results.append(minmax_dim_handler(overload, args, {}))
+                    for result in results:
+                        result = result if isinstance(result, tuple) else (result,)
+                        for actual, ref, spec in zip(result, expected, specs):
+                            self.assertEqual(actual.placements, spec.placements)
+                            self.assertEqual(actual._spec.shard_order, spec.shard_order)
+                            self.assertEqual(actual.full_tensor(), ref)
+                            local_ref = distribute_tensor(ref, mesh, actual.placements)
+                            self.assertEqual(actual.to_local(), local_ref.to_local())
+
+    @parametrize("op_name", ["argmax", "argmin", "max", "min"])
+    @parametrize("keepdim", [False, True])
+    @parametrize("has_partial", [False, True])
+    def test_nonlinear_reduction_shard_order(self, op_name, keepdim, has_partial):
+        from torch.distributed.tensor._dtensor_spec import DTensorSpec, ShardOrderEntry
+        from torch.distributed.tensor.placement_types import _StridedShard
+
+        mesh_shape = (2, 1, 2) if has_partial else (2, 2)
+        mesh = init_device_mesh(self.device_type, mesh_shape)
+        tensor = torch.tensor(self.sample[:3], device=self.device_type)
+        layout = [_StridedShard(1, split_factor=2), Shard(1)]
+        if has_partial:
+            layout.insert(1, Replicate())
+        src = distribute_tensor(tensor, mesh, layout, src_data_rank=None)
+        placements = (Shard(1), Shard(1))
+        if has_partial:
+            placements = (Shard(1), Partial(), Shard(1))
+        mesh_dims = (2, 0) if has_partial else (1, 0)
+        spec = DTensorSpec(
+            mesh,
+            placements,
+            tensor_meta=src._spec.tensor_meta,
+            shard_order=(ShardOrderEntry(1, mesh_dims),),
+        )
+        dt = DTensor(src.to_local(), spec, requires_grad=False)
+        self.assertEqual(dt.full_tensor(), tensor)
+        packet = getattr(torch.ops.aten, op_name)
+        op = packet.dim if op_name in ("max", "min") else packet.default
+        args = (dt, 0, keepdim)
+        plan = _get_output_sharding(op, args, {})
+        specs = plan.output_spec
+        specs = specs if isinstance(specs, tuple) else (specs,)
+        if op_name in ("max", "min"):
+            result = minmax_dim_handler(op, args, {})
+        else:
+            result = op(*args)
+        expected = op(tensor, 0, keepdim)
+        result = result if isinstance(result, tuple) else (result,)
+        expected = expected if isinstance(expected, tuple) else (expected,)
+        for actual, ref, out_spec in zip(result, expected, specs):
+            self.assertEqual(actual.placements, out_spec.placements)
+            self.assertEqual(actual._spec.shard_order, out_spec.shard_order)
+            self.assertEqual(actual.full_tensor(), ref)
+
     def build_device_mesh(self):
         return init_device_mesh(self.device_type, (2, 2))
 
 
+instantiate_parametrized_tests(DistArgMaxArgMinTest)
 DistArgMaxArgMinTestWithLocalTensor = create_local_tensor_test_class(
     DistArgMaxArgMinTest,
     base_class=LocalDTensorContinuousTestBase,

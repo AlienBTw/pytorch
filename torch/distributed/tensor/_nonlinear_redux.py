@@ -18,7 +18,6 @@ from torch.distributed.tensor.placement_types import (
     _StridedShard,
     Partial,
     Placement,
-    Replicate,
     Shard,
 )
 
@@ -58,6 +57,7 @@ def _prep_arguments(
     op_call_repr: str,
     args: tuple[object, ...],
     kwargs: dict[str, object] | None,
+    output_sharding: OutputSharding,
 ) -> tuple[
     torch.Tensor,
     torch.Size,
@@ -95,13 +95,14 @@ def _prep_arguments(
     device_mesh = input_dtensor.device_mesh
     placements = input_dtensor.placements
 
-    # check for partial placements and handle it as a replicate.
-    if any(isinstance(p, Partial) for p in placements):
-        target_placements = [
-            Replicate() if isinstance(p, Partial) else p for p in placements
-        ]
+    # Compute on the input layout required by the propagated output spec.
+    if output_sharding.needs_redistribute:
+        schema = output_sharding.redistribute_schema
+        if schema is None:
+            raise AssertionError("redistribute schema should not be None")
+        target_spec = cast(DTensorSpec, schema.args_schema[0])
         input_dtensor = input_dtensor.redistribute(
-            device_mesh=device_mesh, placements=target_placements
+            device_mesh=target_spec.mesh, placements=target_spec.placements
         )
         placements = input_dtensor.placements
     local_tensor = input_dtensor.to_local()
@@ -226,10 +227,10 @@ def argminmax_handler(
     if op_call not in _ARGMINMAX_REDUCTION_OPS:
         raise NotImplementedError(f"Unsupported reduction op: {op_call}")
 
-    local_tensor, global_shape, device_mesh, placements, dim, keepdim = _prep_arguments(
-        str(op_call), args, kwargs
-    )
     output_sharding = _get_output_sharding(op_call, args, kwargs)
+    local_tensor, global_shape, device_mesh, placements, dim, keepdim = _prep_arguments(
+        str(op_call), args, kwargs, output_sharding
+    )
 
     expected_shape = _get_expected_shape(local_tensor, dim, keepdim)
     shard_mesh_dims = _collect_shard_mesh_dims(
@@ -278,10 +279,10 @@ def minmax_dim_handler(
 
     This is a pure function handler that doesn't require instantiation.
     """
-    local_tensor, global_shape, device_mesh, placements, dim, keepdim = _prep_arguments(
-        str(op_call), args, kwargs
-    )
     output_sharding = _get_output_sharding(op_call, args, kwargs)
+    local_tensor, global_shape, device_mesh, placements, dim, keepdim = _prep_arguments(
+        str(op_call), args, kwargs, output_sharding
+    )
 
     expected_shape = _get_expected_shape(local_tensor, dim, keepdim)
     shard_mesh_dims = _collect_shard_mesh_dims(
