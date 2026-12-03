@@ -357,21 +357,30 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   TORCH_CHECK(
       init_state_ != InitializationState::FINALIZED,
       "ProcessGroupNCCL has been finalized");
-  // Before any teardown or rendezvous, so the old communicator stays usable.
-  // Window registration is collective and a joining rank has no segments, so
-  // the windows cannot be re-created on the new communicator.
-  TORCH_CHECK(
-      !hasLiveSymmetricSegments(),
-      "Cannot reconfigure process group ",
-      name_,
-      " while a symmetric MemPool from dist._new_mem_pool has live segments; "
-      "free the pool's tensors and the pool first");
   auto handles = getOrderedReconfigureHandles(opts);
   auto localHandle = get_reconfigure_handle();
   auto localIt = std::ranges::find(handles, localHandle);
   TORCH_CHECK(
       localIt != handles.end(),
       "Local nccl2 reconfigure handle is not part of the new communicator");
+  // initNcclResources gives the live segments of symmetric pools windows on
+  // the new communicator, which is collective. That works only if every rank
+  // is a member of this communicator, and so holds the same segments; a joining
+  // rank has none. Checked before any teardown or rendezvous, so the old
+  // communicator stays usable.
+  TORCH_CHECK(
+      !hasLiveSymmetricSegments() ||
+          (reconfigure_uuid_ >= 0 &&
+           std::ranges::all_of(
+               handles,
+               [this](const auto& handle) {
+                 return parseNCCLReconfigureHandle(handle).uuid ==
+                     reconfigure_uuid_;
+               })),
+      "Cannot add ranks to process group ",
+      name_,
+      " while a symmetric MemPool from dist._new_mem_pool has live segments; "
+      "free the pool's tensors and the pool first");
   auto newRank = static_cast<int>(std::distance(handles.begin(), localIt));
   auto newSize = static_cast<int>(handles.size());
   auto timeout = opts.timeout.value_or(options_c10d_->timeout);
