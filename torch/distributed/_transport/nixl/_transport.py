@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
+import os
 import time
 import uuid
 from concurrent.futures import Future as _ThreadFuture
@@ -24,21 +26,26 @@ from .._api import (
 from .._work import _FutureWork, _validate_timeout, wait_all
 from ._memory import (
     _Registration,
+    _StorageRegistration,
     NIXLMemory,
     NIXLMemoryView,
     NIXLMutableMemoryView,
     NIXLRemoteBuffer,
+    NIXLStorage,
 )
 from ._work import _live_transports, _NIXLWork
 
 
 if TYPE_CHECKING:
-    from .._api import Memory
+    from .._api import Memory, Storage
 
 
 # Fits every NIXL network plugin: GPUNetIO caps a notification, including the
 # sender's name, at 8 KiB.
 _MAX_NOTIFICATION_SIZE = 4 << 10
+
+# Storage memory types and the NIXL segment type plugins advertise for each.
+_STORAGE_TYPES = {"FILE": "FILE_SEG", "OBJ": "OBJ_SEG", "BLOCK": "BLK_SEG"}
 
 
 def _supported(device: torch.device) -> bool:
@@ -70,6 +77,10 @@ class NIXLTransport(Transport):
     to NIXL's ``create_backend``. NIXL is an optional dependency, imported only
     when selected. Transfers require registered views; raw tensors are rejected
     rather than allocated or registered implicitly.
+
+    Storage plugins such as ``POSIX``, ``GDS``, ``GDS_MT``, and ``OBJ`` move
+    registered tensors to and from files or objects registered with
+    :meth:`register_storage`.
 
     Notifications use the plugin's NIXL support; NIXL rejects them on plugins
     without it, such as storage plugins. Peer ids are agent names. A plugin may
@@ -133,6 +144,9 @@ class NIXLTransport(Transport):
         self._peers: set[str] = set()
         self._remote_agents: set[str] = set()
         self._registrations: dict[tuple[int, int, str], _Registration] = {}
+        self._storage: dict[tuple[str, int], _StorageRegistration] = {}
+        # NIXL identifies objects by device id; keys are passed alongside.
+        self._storage_ids = itertools.count()
         self._transfers: dict[int, Any] = {}
         self._pending: dict[int, _NIXLWork] = {}
         self._operation_lock = RLock()
@@ -354,6 +368,101 @@ class NIXLTransport(Transport):
         _live_transports.add(self)
         return NIXLMemory(self, registration)
 
+    def register_storage(
+        self,
+        memory_type: str,
+        location: int | str,
+        length: int,
+        *,
+        timeout: float | None = None,
+    ) -> NIXLStorage:
+        """Register storage with the plugin for local reads and writes.
+
+        ``"FILE"`` takes a path, opened read-write until unregistration, or an
+        open file descriptor, duplicated until unregistration; ``"OBJ"`` takes
+        the object key; ``"BLOCK"`` takes the plugin's block device id. Object
+        plugins reject writes at nonzero offsets. See
+        :meth:`Transport.register_storage`.
+        """
+        return self._call(
+            lambda: self._register_storage(memory_type, location, length), timeout
+        )
+
+    def _register_storage(
+        self, memory_type: str, location: int | str, length: int
+    ) -> NIXLStorage:
+        agent = self._ensure_open()
+        if memory_type not in _STORAGE_TYPES:
+            raise ValueError(f"memory_type must be one of {tuple(_STORAGE_TYPES)}")
+        if _STORAGE_TYPES[memory_type] not in agent.get_backend_mem_types(self._plugin):
+            raise NotImplementedError(f"{self._plugin} does not support {memory_type}")
+        if type(length) is not int:
+            raise TypeError("length must be an int")
+        if length <= 0:
+            raise ValueError("cannot register empty storage")
+        key = ""
+        owned_fd = None
+        if memory_type == "OBJ":
+            if not isinstance(location, str) or not location:
+                raise TypeError("OBJ storage requires a non-empty object key")
+            key, device_id = location, next(self._storage_ids)
+        elif type(location) is int:
+            if location < 0:
+                raise ValueError("location must be non-negative")
+            device_id = location
+            if memory_type == "FILE":
+                # Own a duplicate so closing the caller's fd cannot retarget it.
+                owned_fd = device_id = os.dup(location)
+        elif memory_type == "FILE" and isinstance(location, str):
+            owned_fd = device_id = os.open(location, os.O_RDWR | os.O_CLOEXEC)
+        else:
+            raise TypeError(f"{memory_type} storage location has the wrong type")
+        try:
+            if (memory_type, device_id) in self._storage:
+                raise ValueError(f"{memory_type} {device_id} is already registered")
+            descs = agent.register_memory(
+                [(0, length, device_id, key)], memory_type, backends=[self._plugin]
+            )
+        except BaseException:
+            if owned_fd is not None:
+                os.close(owned_fd)
+            raise
+        registration = _StorageRegistration(
+            descs, memory_type, device_id, length, os.urandom(16), owned_fd
+        )
+        self._storage[memory_type, device_id] = registration
+        _live_transports.add(self)
+        return NIXLStorage(self, registration)
+
+    def unregister_storage(
+        self, storage: Storage, *, timeout: float | None = None
+    ) -> None:
+        self._call(lambda: self._unregister_storage(storage), timeout)
+
+    def _unregister_storage(self, storage: Storage) -> None:
+        if not isinstance(storage, NIXLStorage) or storage._transport is not self:
+            raise TypeError("storage was not registered by this transport")
+        registration = storage._registration
+        if not registration.active:
+            return
+        if any(
+            cast(NIXLRemoteBuffer, t.remote).metadata == registration.token
+            for t in self._cuda_stream_transfers()
+        ):
+            raise RuntimeError("storage is retained by CUDA stream transfers or graphs")
+        if any(
+            work._buffers[1].metadata == registration.token
+            for work in self._pending.values()
+        ):
+            raise RuntimeError(
+                "storage has pending transfers; wait before unregistering"
+            )
+        self._agent.deregister_memory(registration.descs, backends=[self._plugin])
+        del self._storage[registration.memory_type, registration.device_id]
+        registration.release()
+        if not self._registrations and not self._storage and not self._transfers:
+            _live_transports.discard(self)
+
     def unregister_memory(
         self, memory: Memory, *, timeout: float | None = None
     ) -> None:
@@ -384,7 +493,7 @@ class NIXLTransport(Transport):
                 k for k, value in self._registrations.items() if value is registration
             )
             del self._registrations[key]
-            if not self._registrations and not self._transfers:
+            if not self._registrations and not self._storage and not self._transfers:
                 _live_transports.discard(self)
 
     def _remote_buffer(self, registration: _Registration) -> NIXLRemoteBuffer:
@@ -406,6 +515,16 @@ class NIXLTransport(Transport):
     def _check_transfer(
         self, local_buffer: MemoryView, remote_buffer: RemoteBuffer, *, mutable: bool
     ) -> None:
+        self._call(
+            lambda: self._validate_transfer(
+                local_buffer, remote_buffer, mutable=mutable
+            ),
+            None,
+        )
+
+    def _validate_transfer(
+        self, local_buffer: MemoryView, remote_buffer: RemoteBuffer, *, mutable: bool
+    ) -> None:
         expected_type = NIXLMutableMemoryView if mutable else NIXLMemoryView
         if not isinstance(local_buffer, expected_type) or (
             local_buffer._memory._transport is not self
@@ -413,7 +532,21 @@ class NIXLTransport(Transport):
             raise TypeError("local_buffer was not registered by this transport")
         if not isinstance(remote_buffer, NIXLRemoteBuffer):
             raise TypeError("remote_buffer was not registered by a NIXL transport")
-        if remote_buffer.agent_name not in self._peers:
+        if remote_buffer.memory_type in _STORAGE_TYPES:
+            storage = self._storage.get(
+                (remote_buffer.memory_type, remote_buffer.device_id)
+            )
+            if (
+                remote_buffer.agent_name != self._name
+                or storage is None
+                or remote_buffer.metadata != storage.token
+            ):
+                raise ValueError("storage was not registered by this transport")
+            if remote_buffer.address < 0 or (
+                remote_buffer.address + local_buffer.size() > storage.length
+            ):
+                raise ValueError("local view does not fit in the registered storage")
+        elif remote_buffer.agent_name not in self._peers:
             raise ValueError("remote buffer does not belong to a connected peer")
         if local_buffer.size() > remote_buffer.length:
             raise ValueError("local view does not fit in the remote buffer")
@@ -438,19 +571,26 @@ class NIXLTransport(Transport):
         notification: bytes | None,
     ) -> _NIXLWork:
         agent = self._ensure_open()
-        self._check_transfer(local_buffer, remote_buffer, mutable=mutable)
+        self._validate_transfer(local_buffer, remote_buffer, mutable=mutable)
+        local_buffer = cast(NIXLMemoryView, local_buffer)
+        remote_buffer = cast(NIXLRemoteBuffer, remote_buffer)
+        storage = remote_buffer.memory_type in _STORAGE_TYPES
         if notification is not None:
+            if storage:
+                raise ValueError("storage transfers cannot carry notifications")
             self._check_notification(notification)
             if local_buffer.size() == 0:
                 raise ValueError("zero-byte transfers cannot carry notifications")
-        local_buffer = cast(NIXLMemoryView, local_buffer)
-        remote_buffer = cast(NIXLRemoteBuffer, remote_buffer)
         registration = local_buffer._memory._registration
         work = _NIXLWork(self, local_buffer, remote_buffer, timeout)
         if local_buffer.size() == 0:
             work._done = True
             return work
-        loaded_name = _agent_name(agent.add_remote_agent(remote_buffer.metadata))
+        loaded_name = (
+            self._name
+            if storage
+            else _agent_name(agent.add_remote_agent(remote_buffer.metadata))
+        )
         if loaded_name != remote_buffer.agent_name:
             # Keep agents loaded by other peers; they may have transfers in flight.
             if loaded_name not in self._remote_agents:
@@ -697,6 +837,10 @@ class NIXLTransport(Transport):
             agent.deregister_memory(registration.descs, backends=[self._plugin])
             registration.active = False
             del self._registrations[key]
+        for key, storage in list(self._storage.items()):
+            agent.deregister_memory(storage.descs, backends=[self._plugin])
+            del self._storage[key]
+            storage.release()
         for name in list(self._remote_agents):
             agent.remove_remote_agent(name)
             self._remote_agents.remove(name)
