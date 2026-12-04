@@ -214,6 +214,7 @@ ncclResult_t NCCLException::getResult() const noexcept {
 }
 
 ProcessGroupNCCL::~ProcessGroupNCCL() {
+  closeCoalescing();
   if (init_state_ == InitializationState::INITIALIZED) {
     TC_LOG(WARNING, this)
         << "ProcessGroupNCCL " << name_
@@ -611,6 +612,7 @@ void ProcessGroupNCCL::finalize() {
   // timeout, which is a teardown result to report to the caller, not a reason
   // to terminate the process.
   stopWatchdog();
+  closeCoalescing();
   drainRetiredGraphWork();
 
   // Wait for all pending work objects to complete and get final status
@@ -832,48 +834,23 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::sendImpl(
       name_, comm_size_, "send", dst, sequence_number_, tensor, tensor);
 
   c10::cuda::CUDAGuard device_guard(device_);
+  CoalescingGuard group(*this);
   cudaStream_t stream = getOperationStream(async_op);
-  auto work = async_op ? createWork(stream, timeout, tensor)
-                       : createWork(stream, timeout);
-
-  // Record start event before NCCL operation
+  auto work = createWork(stream, timeout, tensor, async_op);
   work->recordStart("send", tensor);
-
-  // Wrap in ncclGroupStart/End so the kernel is enqueued on the stream before
-  // we record the end event. Without the group wrapper, a non-blocking NCCL
-  // comm may defer the kernel launch past the end-event record, so the event
-  // can fire before the transfer completes and work.wait() returns with
-  // stale/partial data. Matches batch_op_issue and stock
-  // ProcessGroupNCCL::pointToPoint. (TorchComms fix D109625550.)
-  NCCL_CHECK(
-      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
-  try {
-    NCCL_CHECK_NONBLOCKING(
-        nccl_api_,
-        nccl_comm_,
-        nccl_api_->send(
-            tensor.data_ptr(),
-            tensor.numel(),
-            getNcclDataType(tensor),
-            dst,
-            nccl_comm_,
-            stream),
-        "NCCL Send failed");
-  } catch (...) {
-    // Close the group even on failure so the comm is not left mid-group for
-    // subsequent operations on this thread. groupEnd's own error is only logged
-    // since we are already propagating the original error.
-    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-    throw;
-  }
-  waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
-
-  // Record end event after NCCL operation
-  work->recordEnd();
-
-  // Enqueue the work after events have been recorded
-  enqueueWork(work, stream);
-
+  NCCL_CHECK_NONBLOCKING(
+      nccl_api_,
+      nccl_comm_,
+      nccl_api_->send(
+          tensor.data_ptr(),
+          tensor.numel(),
+          getNcclDataType(tensor),
+          dst,
+          nccl_comm_,
+          stream),
+      "NCCL Send failed");
+  finishWork(work, stream, async_op);
+  group.finish();
   return work;
 }
 
@@ -891,137 +868,23 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::recvImpl(
       name_, comm_size_, "recv", src, sequence_number_, tensor, tensor);
 
   c10::cuda::CUDAGuard device_guard(device_);
+  CoalescingGuard group(*this);
   cudaStream_t stream = getOperationStream(async_op);
-  auto work = createWork(stream, timeout);
-
-  // Record start event before NCCL operation
+  auto work = createWork(stream, timeout, tensor, async_op);
   work->recordStart("recv", tensor);
-
-  // Wrap in ncclGroupStart/End -- see sendImpl comment for rationale.
-  // (TorchComms fix D109625550.)
-  NCCL_CHECK(
-      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
-  try {
-    NCCL_CHECK_NONBLOCKING(
-        nccl_api_,
-        nccl_comm_,
-        nccl_api_->recv(
-            tensor.data_ptr(),
-            tensor.numel(),
-            getNcclDataType(tensor),
-            src,
-            nccl_comm_,
-            stream),
-        "NCCL Recv failed");
-  } catch (...) {
-    // Close the group even on failure so the comm is not left mid-group for
-    // subsequent operations on this thread. groupEnd's own error is only logged
-    // since we are already propagating the original error.
-    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-    throw;
-  }
-  waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
-
-  // Record end event after NCCL operation
-  work->recordEnd();
-
-  // Enqueue the work after events have been recorded
-  enqueueWork(work, stream);
-
-  return work;
-}
-
-// Batch P2P Operations
-c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::batch_op_issue(
-    const std::vector<BatchSendRecv::P2POp>& ops,
-    bool async_op,
-    std::chrono::milliseconds timeout) {
-  checkInitialized();
-  checkAndAbortIfTimedOutOrError();
-  TORCH_CHECK(!ops.empty(), "Cannot issue empty batch operation");
-
-  // Collect input and output tensors for work tracking
-  std::vector<at::Tensor> input_tensors;
-  std::vector<at::Tensor> output_tensors;
-
-  for (const auto& op : ops) {
-    checkTensorDevice(op.tensor);
-    if (op.type == BatchSendRecv::P2POp::OpType::SEND) {
-      at::Tensor tensor = op.tensor;
-      ensureTensorContiguous(tensor);
-      input_tensors.push_back(tensor);
-    } else if (op.type == BatchSendRecv::P2POp::OpType::RECV) {
-      at::Tensor tensor = op.tensor;
-      ensureTensorContiguous(tensor);
-      output_tensors.push_back(tensor);
-    } else {
-      TORCH_CHECK(false, "Unknown op type");
-    }
-  }
-
-  TracingGuard tracingGuard(
-      name_,
-      comm_size_,
-      "batch_op_issue",
-      rank_,
-      sequence_number_,
-      input_tensors,
-      output_tensors);
-
-  c10::cuda::CUDAGuard device_guard(device_);
-  cudaStream_t stream = getOperationStream(async_op);
-  auto work = createWork(stream, timeout, input_tensors);
-
-  // Record start event before NCCL operations
-  work->recordStart("batch_op_issue");
-
-  // Start NCCL group for batched operations
-  NCCL_CHECK(
-      nccl_api_, nccl_comm_, nccl_api_->groupStart(), "NCCL GroupStart failed");
-
-  try {
-    // Issue each operation individually
-    for (const auto& op : ops) {
-      if (op.type == BatchSendRecv::P2POp::OpType::SEND) {
-        NCCL_CHECK_NONBLOCKING(
-            nccl_api_,
-            nccl_comm_,
-            nccl_api_->send(
-                op.tensor.data_ptr(),
-                op.tensor.numel(),
-                getNcclDataType(op.tensor),
-                op.peer,
-                nccl_comm_,
-                stream),
-            "NCCL Send failed in batch operation");
-      } else if (op.type == BatchSendRecv::P2POp::OpType::RECV) {
-        NCCL_CHECK_NONBLOCKING(
-            nccl_api_,
-            nccl_comm_,
-            nccl_api_->recv(
-                op.tensor.data_ptr(),
-                op.tensor.numel(),
-                getNcclDataType(op.tensor),
-                op.peer,
-                nccl_comm_,
-                stream),
-            "NCCL Recv failed in batch operation");
-      }
-    }
-  } catch (...) {
-    NCCL_CHECK_IGNORE(nccl_api_, nccl_api_->groupEnd(), "NCCL GroupEnd failed");
-    throw;
-  }
-
-  // End NCCL group
-  waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
-
-  // Record end event after NCCL operations
-  work->recordEnd();
-
-  // Enqueue the work after events have been recorded
-  enqueueWork(work, stream);
-
+  NCCL_CHECK_NONBLOCKING(
+      nccl_api_,
+      nccl_comm_,
+      nccl_api_->recv(
+          tensor.data_ptr(),
+          tensor.numel(),
+          getNcclDataType(tensor),
+          src,
+          nccl_comm_,
+          stream),
+      "NCCL Recv failed");
+  finishWork(work, stream, async_op);
+  group.finish();
   return work;
 }
 
@@ -1043,8 +906,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::broadcastImpl(
   c10::cuda::CUDAGuard device_guard(device_);
   cudaStream_t stream = getOperationStream(async_op);
 
-  auto work = async_op ? createWork(stream, timeout, tensor)
-                       : createWork(stream, timeout);
+  auto work = createWork(stream, timeout, tensor, async_op);
 
   // Record start event before NCCL operation
   work->recordStart("broadcast", tensor);
@@ -1062,10 +924,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::broadcastImpl(
       "NCCL Broadcast failed");
 
   // Record end event after NCCL operation
-  work->recordEnd();
-
-  // Enqueue the work after events have been recorded
-  enqueueWork(work, stream);
+  finishWork(work, stream, async_op);
 
   return work;
 }
@@ -1086,8 +945,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::all_reduce(
 
   c10::cuda::CUDAGuard device_guard(device_);
   cudaStream_t stream = getOperationStream(async_op);
-  auto work = async_op ? createWork(stream, timeout, tensor)
-                       : createWork(stream, timeout);
+  auto work = createWork(stream, timeout, tensor, async_op);
 
   // Record start event before NCCL operation
   work->recordStart("all_reduce", tensor);
@@ -1107,10 +965,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::all_reduce(
       "NCCL AllReduce failed");
 
   // Record end event after NCCL operation
-  work->recordEnd();
-
-  // Enqueue the work after events have been recorded
-  enqueueWork(work, stream);
+  finishWork(work, stream, async_op);
 
   return work;
 }
@@ -1132,8 +987,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::reduceImpl(
 
   c10::cuda::CUDAGuard device_guard(device_);
   cudaStream_t stream = getOperationStream(async_op);
-  auto work = async_op ? createWork(stream, timeout, tensor)
-                       : createWork(stream, timeout);
+  auto work = createWork(stream, timeout, tensor, async_op);
 
   // Record start event before NCCL operation
   work->recordStart("reduce", tensor);
@@ -1154,10 +1008,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::reduceImpl(
       "NCCL Reduce failed");
 
   // Record end event after NCCL operation
-  work->recordEnd();
-
-  // Enqueue the work after events have been recorded
-  enqueueWork(work, stream);
+  finishWork(work, stream, async_op);
 
   return work;
 }
@@ -1224,8 +1075,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::all_gather(
           local_outputs[i].storage().data_ptr(), operation_stream);
     }
   }
-  auto work = async_op ? createWork(stream, timeout, tensor)
-                       : createWork(stream, timeout);
+  auto work = createWork(stream, timeout, tensor, async_op);
 
   work->recordStart("all_gather", tensor);
 
@@ -1258,18 +1108,13 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::all_gather(
   waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
 
   if (needs_staging) {
-    at::cuda::CUDAStreamGuard stream_guard(operation_stream);
-    for (size_t i = 0; i < tensor_list.size(); ++i) {
+    for (const auto i : c10::irange(tensor_list.size())) {
       if (local_outputs[i].device() != tensor_list[i].device()) {
-        tensor_list[i].copy_(local_outputs[i], true);
+        work->outputCopies_.emplace_back(tensor_list[i], local_outputs[i]);
       }
     }
   }
-
-  work->recordEnd();
-
-  // Enqueue the work after events have been recorded
-  enqueueWork(work, stream);
+  finishWork(work, stream, async_op);
 
   return work;
 }
@@ -1279,7 +1124,8 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::allGatherSingleImpl(
     const at::Tensor& input,
     bool async_op,
     std::chrono::milliseconds timeout,
-    const MaterializedCollectiveConfig& native_config) {
+    const MaterializedCollectiveConfig& native_config,
+    at::ArrayRef<at::Tensor> outputList) {
   checkInitialized();
   checkAndAbortIfTimedOutOrError();
   ensureTensorContiguous(output);
@@ -1292,6 +1138,15 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::allGatherSingleImpl(
       output.numel() == input.numel() * comm_size_,
       "Output tensor size must be input_size * comm_size for allGatherSingleImpl");
 
+  std::vector<std::pair<at::Tensor, at::Tensor>> copies;
+  if (!outputList.empty()) {
+    auto rows = output.view({comm_size_, input.numel()});
+    for (const auto i : c10::irange(outputList.size())) {
+      copies.emplace_back(
+          outputList[i], rows[static_cast<int64_t>(i)].view_as(outputList[i]));
+    }
+  }
+
   TracingGuard tracingGuard(
       name_,
       comm_size_,
@@ -1303,9 +1158,9 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::allGatherSingleImpl(
 
   c10::cuda::CUDAGuard device_guard(device_);
   cudaStream_t stream = getOperationStream(async_op);
-  auto work = async_op ? createWork(stream, timeout, input)
-                       : createWork(stream, timeout);
+  auto work = createWork(stream, timeout, input, async_op);
 
+  work->outputCopies_ = std::move(copies);
   work->recordStart("_all_gather_base", input);
 
   waitForNcclOperation(
@@ -1320,10 +1175,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::allGatherSingleImpl(
       timeout,
       "NCCL AllGather failed");
 
-  work->recordEnd();
-
-  // Enqueue the work after events have been recorded
-  enqueueWork(work, stream);
+  finishWork(work, stream, async_op);
 
   return work;
 }
@@ -1366,8 +1218,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::reduce_scatter(
 
   c10::cuda::CUDAGuard device_guard(device_);
   cudaStream_t stream = getOperationStream(async_op);
-  auto work = async_op ? createWork(stream, timeout, input_list)
-                       : createWork(stream, timeout);
+  auto work = createWork(stream, timeout, input_list, async_op);
 
   work->recordStart("reduce_scatter", input_list);
 
@@ -1419,10 +1270,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::reduce_scatter(
 
   waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
 
-  work->recordEnd();
-
-  // Enqueue the work after events have been recorded
-  enqueueWork(work, stream);
+  finishWork(work, stream, async_op);
 
   return work;
 }
@@ -1457,8 +1305,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::reduceScatterSingleImpl(
 
   c10::cuda::CUDAGuard device_guard(device_);
   cudaStream_t stream = getOperationStream(async_op);
-  auto work = async_op ? createWork(stream, timeout, input)
-                       : createWork(stream, timeout);
+  auto work = createWork(stream, timeout, input, async_op);
 
   // Record start event before NCCL operation
   work->recordStart("_reduce_scatter_base", input);
@@ -1478,10 +1325,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::reduceScatterSingleImpl(
       "NCCL ReduceScatter failed");
 
   // Record end event after NCCL operation
-  work->recordEnd();
-
-  // Enqueue the work after events have been recorded
-  enqueueWork(work, stream);
+  finishWork(work, stream, async_op);
 
   return work;
 }
@@ -1519,8 +1363,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::allToAllSingleImpl(
 
   c10::cuda::CUDAGuard device_guard(device_);
   cudaStream_t stream = getOperationStream(async_op);
-  auto work = async_op ? createWork(stream, timeout, input)
-                       : createWork(stream, timeout);
+  auto work = createWork(stream, timeout, input, async_op);
 
   // Record start event before NCCL operation
   work->recordStart("all_to_all", input);
@@ -1574,10 +1417,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::allToAllSingleImpl(
 #endif
 
   // Record end event after NCCL operation
-  work->recordEnd();
-
-  // Enqueue the work after events have been recorded
-  enqueueWork(work, stream);
+  finishWork(work, stream, async_op);
 
   return work;
 }
@@ -1633,8 +1473,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::all_to_all_v_single(
 
   c10::cuda::CUDAGuard device_guard(device_);
   cudaStream_t stream = getOperationStream(async_op);
-  auto work = async_op ? createWork(stream, timeout, input)
-                       : createWork(stream, timeout);
+  auto work = createWork(stream, timeout, input, async_op);
 
   // Record start event before NCCL operation
   work->recordStart("all_to_all", input);
@@ -1706,10 +1545,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::all_to_all_v_single(
   waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
 
   // Record end event after NCCL operation
-  work->recordEnd();
-
-  // Enqueue the work after events have been recorded
-  enqueueWork(work, stream);
+  finishWork(work, stream, async_op);
 
   return work;
 }
@@ -1747,8 +1583,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::all_to_all(
 
   c10::cuda::CUDAGuard device_guard(device_);
   cudaStream_t stream = getOperationStream(async_op);
-  auto work = async_op ? createWork(stream, timeout, input_tensor_list)
-                       : createWork(stream, timeout);
+  auto work = createWork(stream, timeout, input_tensor_list, async_op);
 
   // Record start event before NCCL operations
   work->recordStart("all_to_all", input_tensor_list);
@@ -1792,10 +1627,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::all_to_all(
   waitForNcclOperation(nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
 
   // Record end event after NCCL operations
-  work->recordEnd();
-
-  // Enqueue the work after events have been recorded
-  enqueueWork(work, stream);
+  finishWork(work, stream, async_op);
 
   return work;
 }
@@ -1847,10 +1679,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::barrierImpl(
       "NCCL Barrier failed");
 
   // Record end event after NCCL operation
-  work->recordEnd();
-
-  // Enqueue the work after events have been recorded
-  enqueueWork(work, stream);
+  finishWork(work, stream, async_op);
 
   return work;
 }
@@ -1893,11 +1722,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::scatterImpl(
 
   c10::cuda::CUDAGuard device_guard(device_);
   cudaStream_t stream = getOperationStream(async_op);
-  std::vector<at::Tensor> input_tensors;
-  if (async_op && rank_ == root) {
-    input_tensors = input_tensor_list;
-  }
-  auto work = createWork(stream, timeout, input_tensors);
+  auto work = createWork(stream, timeout, input_tensor_list, async_op);
 
   // Record start event before NCCL operations. Like legacy, record the output
   // shape: it is the same on every rank, inputs exist only on the root.
@@ -1935,9 +1760,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::scatterImpl(
     waitForNcclOperation(
         nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
 
-    at::cuda::CUDAStreamGuard stream_guard(
-        at::cuda::getStreamFromExternal(stream, device_.index()));
-    output_tensor.copy_(input_tensor_list[root], true);
+    work->outputCopies_.emplace_back(output_tensor, input_tensor_list[root]);
   } else {
     // Non-root ranks receive from root
     NCCL_CHECK(
@@ -1967,10 +1790,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::scatterImpl(
   }
 
   // Record end event after NCCL operations
-  work->recordEnd();
-
-  // Enqueue the work after events have been recorded
-  enqueueWork(work, stream);
+  finishWork(work, stream, async_op);
 
   return work;
 }
@@ -2019,8 +1839,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::gatherImpl(
   if (rank_ == root) {
     output_tensors = output_tensor_list;
   }
-  auto work = async_op ? createWork(stream, timeout, input_tensor)
-                       : createWork(stream, timeout);
+  auto work = createWork(stream, timeout, input_tensor, async_op);
 
   // Record start event before NCCL operations
   work->recordStart("gather", input_tensor);
@@ -2041,8 +1860,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::gatherImpl(
             native_config),
         timeout,
         "NCCL Gather failed");
-    work->recordEnd();
-    enqueueWork(work, stream);
+    finishWork(work, stream, async_op);
     return work;
   }
 #else
@@ -2080,9 +1898,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::gatherImpl(
     waitForNcclOperation(
         nccl_api_->groupEnd(), timeout, "NCCL GroupEnd failed");
 
-    at::cuda::CUDAStreamGuard stream_guard(
-        at::cuda::getStreamFromExternal(stream, device_.index()));
-    output_tensor_list[root].copy_(input_tensor, true);
+    work->outputCopies_.emplace_back(output_tensor_list[root], input_tensor);
   } else {
     // Non-root ranks send to root
     NCCL_CHECK(
@@ -2112,10 +1928,7 @@ c10::intrusive_ptr<WorkNCCL> ProcessGroupNCCL::gatherImpl(
   }
 
   // Record end event after NCCL operations
-  work->recordEnd();
-
-  // Enqueue the work after events have been recorded
-  enqueueWork(work, stream);
+  finishWork(work, stream, async_op);
 
   return work;
 }
